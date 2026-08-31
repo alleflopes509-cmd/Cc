@@ -1,0 +1,100 @@
+name: RDP-Fixed
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Configure Core RDP and Firewall Settings
+        run: |
+          # Ativa conexões RDP no Registro do Windows
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+
+          # Escancara as portas do Firewall para não haver bloqueios locais
+          netsh advfirewall firewall set rule group="remote desktop" new enable=Yes
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Secure Password
+        run: |
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name "RDPAdmin" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "RDPAdmin"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDPAdmin"
+          
+          # Mostra a senha de forma limpa nos logs do GitHub Actions
+          Write-Host "=========================================="
+          Write-Host "USUÁRIO RDP CRIADO: RDPAdmin"
+          Write-Host "SENHA DA MÁQUINA: $password"
+          Write-Host "=========================================="
+          
+          echo "RDP_PASS=$password" >> $env:GITHUB_ENV
+
+      - name: Install and Initialize Tailscale
+        run: |
+          $tsUrl = "https://tailscale.com"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+          
+          # Força o início do serviço e aguarda 10 segundos para estabilização de rede
+          Start-Service -Name Tailscale -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 10
+
+      - name: Establish Tailscale Connection
+        run: |
+          # O comando --accept-routes garante estabilidade de tráfego reverso no GitHub
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-${{ github.run_id }} --accept-routes
+          
+          # Captura e validação do IP atribúido
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              if ($tsIP) { $tsIP = $tsIP.Trim() }
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Error "O Tailscale não conseguiu obter um IP da rede privada."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Maintain Connection & Show Data
+        run: |
+          Write-Host "`n=========================================="
+          Write-Host "   MÁQUINA PRONTA - INFORMAÇÕES DE CONEXÃO"
+          Write-Host "=========================================="
+          Write-Host "IP DO TAILSCALE: $env:TAILSCALE_IP"
+          Write-Host "USUÁRIO: RDPAdmin"
+          Write-Host "SENHA: $env:RDP_PASS"
+          Write-Host "=========================================="
+          Write-Host "Abra o Windows App (RDP) no seu PC e use o IP acima."
+          
+          while ($true) {
+              Start-Sleep -Seconds 300
+          }
